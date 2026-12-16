@@ -89,7 +89,9 @@ func listWindows() -> [Win] {
               let name = d[kCGWindowName as String] as? String, !name.isEmpty,
               let bd = d[kCGWindowBounds as String] as? NSDictionary,
               let b = CGRect(dictionaryRepresentation: bd), b.width >= 200, b.height >= 150,
-              (d[kCGWindowAlpha as String] as? Double ?? 1) > 0 else { continue }
+              (d[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+              // Ghosts of closed windows (e.g. Safari's Settings) stay in the full list but can't be looked up alone.
+              !((CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]]) ?? []).isEmpty else { continue }
         out.append((Win(ax: nil, id: id, app: app, title: name, minimized: false), out.count))
     }
     // The on-screen window list is exactly what's visible now, so it also decides the ring (slow apps included).
@@ -132,26 +134,55 @@ func findAX(pid: pid_t, wid: CGWindowID, timeout: Float) -> AXUIElement? {
     return wins.first { windowID($0) == wid }
 }
 
+@_silgen_name("_AXUIElementCreateWithRemoteToken")
+func _AXUIElementCreateWithRemoteToken(_ data: CFData) -> Unmanaged<AXUIElement>?
+
+/// Windows on other desktops aren't in an app's window list, but they still have accessibility handles.
+/// Build candidate handles by id (pid + "coco" + element id, AltTab's technique) until one matches the window.
+func axOnOtherDesktop(_ w: Win) -> AXUIElement? {
+    var token = Data(count: 20)
+    var pid = w.app.processIdentifier, zero: Int32 = 0, magic: Int32 = 0x636f636f
+    token.replaceSubrange(0..<4, with: Data(bytes: &pid, count: 4))
+    token.replaceSubrange(4..<8, with: Data(bytes: &zero, count: 4))
+    token.replaceSubrange(8..<12, with: Data(bytes: &magic, count: 4))
+    let start = CACurrentMediaTime()
+    for var id in UInt64(0)..<1000 where CACurrentMediaTime() - start < 0.3 {
+        token.replaceSubrange(12..<20, with: Data(bytes: &id, count: 8))
+        guard let el = _AXUIElementCreateWithRemoteToken(token as CFData)?.takeRetainedValue() else { continue }
+        if windowID(el) == w.id { return el }
+    }
+    return nil
+}
+
+func isOnScreen(_ id: CGWindowID) -> Bool {
+    let d = (CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]])?.first
+    return d?[kCGWindowIsOnscreen as String] as? Bool ?? false
+}
+
+/// Brings one exact window forward, switching desktops if it's on another one. Apps differ in what moves macOS
+/// to another desktop, so this tries two ways, tested per app with `Deskhand --testfocus`:
+/// 1. Raise the window's accessibility handle (works for most apps, e.g. Grok Bot, Word, Claude).
+/// 2. If it's still not visible, activate the app the way a Dock click does (Teams and Activity Monitor ignore 1),
+///    then raise the exact window once we've arrived.
 func focus(_ w: Win) {
-    let ax = w.ax ?? findAX(w, timeout: 0.5)
+    let ax = w.ax ?? findAX(w, timeout: 0.5) ?? (w.onScreen ? nil : axOnOtherDesktop(w))
     if let ax, w.minimized { AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
     var psn = ProcessSerialNumber()
     GetProcessForPID(w.app.processIdentifier, &psn)
-    _SLPSSetFrontProcessWithOptions(&psn, w.id, 0x200) // 0x200 = user-initiated: macOS switches to that window's desktop
+    _SLPSSetFrontProcessWithOptions(&psn, w.id, 0x200) // picks which of the app's windows comes forward
     makeKeyWindow(&psn, w.id)
-    // On another desktop: macOS only switches desktops for a Launch Services activation (what a Dock click does).
-    // The window-server call above still picks which of the app's windows comes forward.
-    if !w.onScreen, !w.minimized, let url = w.app.bundleURL {
-        let cfg = NSWorkspace.OpenConfiguration(); cfg.activates = true
-        NSWorkspace.shared.openApplication(at: url, configuration: cfg)
-    }
-    if let ax, w.onScreen || w.minimized {
+    if let ax {
         AXUIElementSetAttributeValue(AXUIElementCreateApplication(w.app.processIdentifier), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         raise(ax)
-        return
     }
-    // Accessibility can't raise windows on other desktops until we arrive; raise it once it can.
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { findAX(w, timeout: 1.0).map(raise) }
+    guard !w.onScreen, !w.minimized else { return }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+        if !isOnScreen(w.id), let url = w.app.bundleURL {
+            let cfg = NSWorkspace.OpenConfiguration(); cfg.activates = true
+            NSWorkspace.shared.openApplication(at: url, configuration: cfg)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { findAX(w, timeout: 1.0).map(raise) }
+    }
 }
 
 func focusedWindow() -> AXUIElement? {
@@ -849,7 +880,30 @@ func selfTest() {
     print("selftest ok")
 }
 
+/// Live check (run: Deskhand --testfocus): jumps to every ⌥Tab window in turn and reports whether it ended up
+/// visible and in front. Moves your screens around; minimized windows are skipped so none get restored.
+func testFocus() {
+    let only = CommandLine.arguments.drop { $0 != "--testfocus" }.dropFirst().first // optional: test windows whose name contains this
+    let wins = listWindows().filter { only == nil || $0.label.contains(only!) }, back = listWindows().first
+    var failed = 0
+    for w in wins where !w.minimized {
+        focus(w)
+        RunLoop.main.run(until: Date() + 2.5) // lets the delayed raise and the desktop switch finish
+        let on = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        let visible = on.contains { ($0[kCGWindowNumber as String] as? CGWindowID) == w.id }
+        let topOfApp = on.first { ($0[kCGWindowOwnerPID as String] as? pid_t) == w.app.processIdentifier && ($0[kCGWindowLayer as String] as? Int) == 0 }
+        let inFront = (topOfApp?[kCGWindowNumber as String] as? CGWindowID) == w.id
+        let appFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == w.app.processIdentifier
+        let ok = visible && inFront && appFront
+        if !ok { failed += 1 }
+        print("\(ok ? "PASS" : "FAIL")  started \(w.onScreen ? "here " : "away ")  visible=\(visible) front=\(inFront) appActive=\(appFront)  \(w.label)")
+    }
+    back.map(focus)
+    print("\(failed) failed of \(wins.filter { !$0.minimized }.count)")
+}
+
 if CommandLine.arguments.contains("--selftest") { selfTest(); exit(0) }
+if CommandLine.arguments.contains("--testfocus") { testFocus(); exit(0) }
 
 let app = NSApplication.shared
 let delegate = AppDelegate()
