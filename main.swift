@@ -2,6 +2,7 @@
 import Cocoa
 import ScreenCaptureKit
 import ServiceManagement
+import Sparkle
 
 // Private but long-stable API (used by AltTab, Rectangle, etc.) to map an AX window to its CGWindowID.
 @_silgen_name("_AXUIElementGetWindow") @discardableResult
@@ -755,24 +756,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let axItem = NSMenuItem(title: "", action: #selector(openAccessibility), keyEquivalent: "")
     let recItem = NSMenuItem(title: "", action: #selector(openScreenRecording), keyEquivalent: "")
     let restartItem = NSMenuItem(title: "Restart Deskhand", action: #selector(restart), keyEquivalent: "")
-    let updateItem = NSMenuItem(title: "Update from GitHub", action: #selector(update), keyEquivalent: "")
+    // Sparkle checks the appcast on GitHub Releases daily and installs signed updates.
+    let updater = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
     func applicationDidFinishLaunching(_ n: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = menuBarIcon()
         let menu = NSMenu(); menu.delegate = self
         menu.addItem(withTitle: "⌥⇥ switch windows · ⌥←→↑↓ snap (⌥⇧ while typing)", action: nil, keyEquivalent: "")
         menu.addItem(.separator())
-        [loginItem, axItem, recItem, restartItem, updateItem].forEach { $0.target = self; menu.addItem($0) }
-        let version = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
-        menu.addItem(withTitle: "Version \(version)", action: nil, keyEquivalent: "")
+        [loginItem, axItem, recItem, restartItem].forEach { $0.target = self; menu.addItem($0) }
+        let updates = NSMenuItem(title: "Check for Updates…", action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: "")
+        updates.target = updater; menu.addItem(updates)
+        let info = Bundle.main.infoDictionary ?? [:]
+        menu.addItem(withTitle: "Version \(info["CFBundleShortVersionString"] ?? "?") (\(info["CFBundleVersion"] ?? "?"))", action: nil, keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Deskhand", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
 
-        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        AXIsProcessTrustedWithOptions(opts)
-        if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
+        if !AXIsProcessTrusted() { welcome() }
         startTap()
+    }
+
+    /// First launch: say why Accessibility is needed before macOS asks. Screen Recording is asked for from the menu, only if wanted.
+    func welcome() {
+        NSApp.activate()
+        let a = NSAlert()
+        a.messageText = "Welcome to Deskhand"
+        a.informativeText = """
+            Deskhand needs Accessibility access to see ⌥Tab and ⌥ + arrows and to move your windows. \
+            Click Continue, then turn on Deskhand in System Settings. It starts working straight away.
+
+            Optional: allow Screen Recording from Deskhand's menu bar icon to see window previews in ⌥Tab. \
+            Nothing is recorded or sent anywhere.
+            """
+        a.addButton(withTitle: "Continue")
+        a.runModal()
+        AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
     }
 
     /// The tap needs Accessibility permission; keep retrying until the user grants it.
@@ -797,28 +816,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                                          : "⚠︎ Screen Recording: allow it, then Restart Deskhand…"
     }
 
-    /// Pulls the latest code from GitHub into Application Support and runs its build.sh, which installs and relaunches.
-    @objc func update() {
-        let p = Process(), out = Pipe()
-        p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        p.arguments = ["-lc", """
-            set -e
-            D="$HOME/Library/Application Support/Deskhand/src"
-            if [ -d "$D/.git" ]; then git -C "$D" pull --ff-only; else git clone https://github.com/smodgill1/deskhand.git "$D"; fi
-            "$D/build.sh"
-            """]
-        p.standardOutput = out; p.standardError = out
-        // On success build.sh quits this copy and opens the new one, so only a failure gets here.
-        p.terminationHandler = { p in
-            guard p.terminationStatus != 0 else { return }
-            let log = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            DispatchQueue.main.async {
-                let a = NSAlert(); a.messageText = "Update failed"; a.informativeText = String(log.suffix(1500)); a.runModal()
-            }
-        }
-        do { try p.run() } catch { NSAlert(error: error).runModal() }
-    }
-
     @objc func restart() {
         let cfg = NSWorkspace.OpenConfiguration(); cfg.createsNewApplicationInstance = true
         NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: cfg) { _, _ in
@@ -829,7 +826,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func openPrivacy(_ pane: String) {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_\(pane)")!)
     }
-    @objc func openScreenRecording() { openPrivacy("ScreenCapture") }
+    @objc func openScreenRecording() {
+        if !CGRequestScreenCaptureAccess() { openPrivacy("ScreenCapture") } // the first call adds Deskhand to the list and asks
+    }
     @objc func openAccessibility() { openPrivacy("Accessibility") }
 
     @objc func toggleLogin() {

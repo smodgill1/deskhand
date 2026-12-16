@@ -1,3 +1,4 @@
-build/
+build.nosync/
 build-icon/
+vendor/
 .DS_Store
