@@ -28,6 +28,7 @@ if security find-identity -p codesigning | grep -q "Deskhand Local Signing"; the
 xattr -cr $APP # copied files can carry Finder tags, which codesign rejects
 codesign --force --sign "$SIGN" $APP
 pkill -x Deskhand || true
+while pgrep -x Deskhand >/dev/null; do sleep 0.1; done # open fails (-600) if the old copy is still quitting
 rm -rf /Applications/Deskhand.app && cp -R $APP /Applications/
 open /Applications/Deskhand.app
 echo "installed /Applications/Deskhand.app"

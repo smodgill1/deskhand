@@ -15,25 +15,34 @@ func axGet<T>(_ el: AXUIElement, _ attr: String) -> T? {
     return v as? T
 }
 
-func axElement(_ el: AXUIElement, _ attr: String) -> AXUIElement? {
+/// A CF-typed attribute. `as?` to a CF type always succeeds, so the type has to be checked by id.
+func axCopy(_ el: AXUIElement, _ attr: String, _ type: CFTypeID) -> CFTypeRef? {
     var v: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success, let v,
-          CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
-    return (v as! AXUIElement)
+    guard AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success, let v, CFGetTypeID(v) == type else { return nil }
+    return v
 }
 
+func axElement(_ el: AXUIElement, _ attr: String) -> AXUIElement? { axCopy(el, attr, AXUIElementGetTypeID()).map { $0 as! AXUIElement } }
+
 func axFrame(_ w: AXUIElement) -> CGRect? {
-    func val(_ a: String) -> AXValue? {
-        var v: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(w, a as CFString, &v) == .success, let v,
-              CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
-        return (v as! AXValue)
-    }
-    guard let p = val(kAXPositionAttribute), let s = val(kAXSizeAttribute) else { return nil }
+    guard let p = axCopy(w, kAXPositionAttribute, AXValueGetTypeID()), let s = axCopy(w, kAXSizeAttribute, AXValueGetTypeID()) else { return nil }
     var pt = CGPoint.zero, sz = CGSize.zero
-    AXValueGetValue(p, .cgPoint, &pt); AXValueGetValue(s, .cgSize, &sz)
+    AXValueGetValue(p as! AXValue, .cgPoint, &pt); AXValueGetValue(s as! AXValue, .cgSize, &sz)
     return CGRect(origin: pt, size: sz)
 }
+
+/// An app's accessibility window list. The timeout keeps a hung app from freezing Deskhand.
+func axWindows(_ pid: pid_t, timeout: Float) -> [AXUIElement]? {
+    let el = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(el, timeout)
+    return axGet(el, kAXWindowsAttribute)
+}
+
+/// The window server's window list (desktop icons and wallpaper left out).
+func cgWindows(_ o: CGWindowListOption) -> [[String: Any]] {
+    CGWindowListCopyWindowInfo(o.union(.excludeDesktopElements), kCGNullWindowID) as? [[String: Any]] ?? []
+}
+func bounds(_ d: [String: Any]) -> CGRect? { (d[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) } }
 
 func axSetFrame(_ w: AXUIElement, _ r: CGRect) {
     var o = r.origin, s = r.size
@@ -60,43 +69,37 @@ struct Win {
 
 /// Every standard window of every regular app, front-most first (z-order ≈ most recently used).
 func listWindows() -> [Win] {
-    let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
     var z: [CGWindowID: Int] = [:]
-    for (i, d) in info.enumerated() where (d[kCGWindowLayer as String] as? Int) == 0 {
+    for (i, d) in cgWindows(.optionOnScreenOnly).enumerated() where (d[kCGWindowLayer as String] as? Int) == 0 {
         if let n = d[kCGWindowNumber as String] as? CGWindowID { z[n] = i }
     }
-    var out: [(Win, Int)] = []
+    var out: [Win] = []
     let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
     for app in apps {
-        let el = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(el, 0.25) // a hung app must not freeze the switcher
-        guard let wins: [AXUIElement] = axGet(el, kAXWindowsAttribute) else { continue }
+        guard let wins = axWindows(app.processIdentifier, timeout: 0.25) else { continue }
         for w in wins where (axGet(w, kAXSubroleAttribute) as String?) == kAXStandardWindowSubrole {
-            let win = Win(ax: w, id: windowID(w), app: app, title: axGet(w, kAXTitleAttribute) ?? "",
-                          minimized: axGet(w, kAXMinimizedAttribute) ?? false)
-            out.append((win, out.count))
+            out.append(Win(ax: w, id: windowID(w), app: app, title: axGet(w, kAXTitleAttribute) ?? "",
+                           minimized: axGet(w, kAXMinimizedAttribute) ?? false))
         }
     }
     // Accessibility only lists windows on the desktops you can see. The window server also knows the rest
     // (other desktops, full-screen apps); add those it reports with a real title and size.
-    // shortcut: titled + ≥200×150 is a heuristic for "real window"; tighten it if phantom tiles appear in the log.
-    let seen = Set(out.map { $0.0.id })
+    // shortcut: titled + ≥200×150 is a heuristic for "real window"; tighten it if phantom tiles show up in ⌥Tab.
+    let seen = Set(out.map(\.id))
     let byPid = Dictionary(apps.map { ($0.processIdentifier, $0) }, uniquingKeysWith: { a, _ in a })
-    let all = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-    for d in all where (d[kCGWindowLayer as String] as? Int) == 0 {
+    for d in cgWindows(.optionAll) where (d[kCGWindowLayer as String] as? Int) == 0 {
         guard let id = d[kCGWindowNumber as String] as? CGWindowID, !seen.contains(id),
               let pid = d[kCGWindowOwnerPID as String] as? pid_t, let app = byPid[pid],
               let name = d[kCGWindowName as String] as? String, !name.isEmpty,
-              let bd = d[kCGWindowBounds as String] as? NSDictionary,
-              let b = CGRect(dictionaryRepresentation: bd), b.width >= 200, b.height >= 150,
+              let b = bounds(d), b.width >= 200, b.height >= 150,
               (d[kCGWindowAlpha as String] as? Double ?? 1) > 0,
               // Ghosts of closed windows (e.g. Safari's Settings) stay in the full list but can't be looked up alone.
-              !((CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]]) ?? []).isEmpty else { continue }
-        out.append((Win(ax: nil, id: id, app: app, title: name, minimized: false), out.count))
+              windowInfo(id) != nil else { continue }
+        out.append(Win(ax: nil, id: id, app: app, title: name, minimized: false))
     }
     // The on-screen window list is exactly what's visible now, so it also decides the ring (slow apps included).
-    return out.sorted { (z[$0.0.id] ?? Int.max, $0.1) < (z[$1.0.id] ?? Int.max, $1.1) }
-        .map { var w = $0.0; w.onScreen = z[w.id] != nil; return w }
+    return out.enumerated().sorted { (z[$0.element.id] ?? .max, $0.offset) < (z[$1.element.id] ?? .max, $1.offset) }
+        .map { var w = $0.element; w.onScreen = z[w.id] != nil; return w }
 }
 
 func raise(_ ax: AXUIElement) {
@@ -118,8 +121,7 @@ func makeKeyWindow(_ psn: inout ProcessSerialNumber, _ wid: CGWindowID) {
     var bytes = [UInt8](repeating: 0, count: 0xf8)
     bytes[0x04] = 0xf8
     bytes[0x3a] = 0x10
-    var w = wid
-    withUnsafeBytes(of: &w) { for i in 0..<4 { bytes[0x3c + i] = $0[i] } }
+    withUnsafeBytes(of: wid) { for i in 0..<4 { bytes[0x3c + i] = $0[i] } }
     for i in 0x20..<0x30 { bytes[i] = 0xff }
     bytes[0x08] = 0x01; SLPSPostEventRecordTo(&psn, &bytes[0])
     bytes[0x08] = 0x02; SLPSPostEventRecordTo(&psn, &bytes[0])
@@ -128,10 +130,7 @@ func makeKeyWindow(_ psn: inout ProcessSerialNumber, _ wid: CGWindowID) {
 /// Finds the window's accessibility handle, waiting longer than the switcher does (slow apps like Office).
 func findAX(_ w: Win, timeout: Float) -> AXUIElement? { findAX(pid: w.app.processIdentifier, wid: w.id, timeout: timeout) }
 func findAX(pid: pid_t, wid: CGWindowID, timeout: Float) -> AXUIElement? {
-    let appEl = AXUIElementCreateApplication(pid)
-    AXUIElementSetMessagingTimeout(appEl, timeout)
-    let wins: [AXUIElement] = axGet(appEl, kAXWindowsAttribute) ?? []
-    return wins.first { windowID($0) == wid }
+    (axWindows(pid, timeout: timeout) ?? []).first { windowID($0) == wid }
 }
 
 @_silgen_name("_AXUIElementCreateWithRemoteToken")
@@ -140,10 +139,9 @@ func _AXUIElementCreateWithRemoteToken(_ data: CFData) -> Unmanaged<AXUIElement>
 /// Windows on other desktops aren't in an app's window list, but they still have accessibility handles.
 /// Build candidate handles by id (pid + "coco" + element id, AltTab's technique) until one matches the window.
 func axOnOtherDesktop(_ w: Win) -> AXUIElement? {
-    var token = Data(count: 20)
-    var pid = w.app.processIdentifier, zero: Int32 = 0, magic: Int32 = 0x636f636f
+    var token = Data(count: 20) // bytes 4..<8 stay zero
+    var pid = w.app.processIdentifier, magic: Int32 = 0x636f636f
     token.replaceSubrange(0..<4, with: Data(bytes: &pid, count: 4))
-    token.replaceSubrange(4..<8, with: Data(bytes: &zero, count: 4))
     token.replaceSubrange(8..<12, with: Data(bytes: &magic, count: 4))
     let start = CACurrentMediaTime()
     for var id in UInt64(0)..<1000 where CACurrentMediaTime() - start < 0.3 {
@@ -154,10 +152,11 @@ func axOnOtherDesktop(_ w: Win) -> AXUIElement? {
     return nil
 }
 
-func isOnScreen(_ id: CGWindowID) -> Bool {
-    let d = (CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]])?.first
-    return d?[kCGWindowIsOnscreen as String] as? Bool ?? false
+/// The window server's record of one window; nil once the window is gone.
+func windowInfo(_ id: CGWindowID) -> [String: Any]? {
+    (CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]])?.first
 }
+func isOnScreen(_ id: CGWindowID) -> Bool { windowInfo(id)?[kCGWindowIsOnscreen as String] as? Bool ?? false }
 
 /// Brings one exact window forward, switching desktops if it's on another one. Apps differ in what moves macOS
 /// to another desktop, so this tries two ways, tested per app with `Deskhand --testfocus`:
@@ -300,6 +299,21 @@ func gridNeighbour(_ cells: [(Int, Int)], from: Int, dr: Int) -> Int? {
     return cells.indices.filter { cells[$0].1 == to }.min { abs(cells[$0].0 - c) < abs(cells[$1].0 - c) }
 }
 
+/// A borderless floating panel above all windows, on every desktop: the ⌥Tab panel and the divider overlay.
+func overlayPanel(_ r: NSRect, shadow: Bool) -> NSPanel {
+    let p = NSPanel(contentRect: r, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    p.level = .popUpMenu; p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = shadow
+    p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+    return p
+}
+
+func frosted(_ frame: NSRect = .zero, radius: CGFloat) -> NSVisualEffectView {
+    let fx = NSVisualEffectView(frame: frame)
+    fx.material = .hudWindow; fx.blendingMode = .behindWindow; fx.state = .active
+    fx.wantsLayer = true; fx.layer?.cornerRadius = radius; fx.layer?.masksToBounds = true
+    return fx
+}
+
 /// The frosted ⌥Tab panel of window tiles.
 final class Picker {
     let wins: [Win], panel: NSPanel
@@ -315,23 +329,16 @@ final class Picker {
         let k = max(1, min(n, Int((maxW - 2 * pad + gap) / (Tile.W + gap))))
         // Cells: one row if everything fits; otherwise the on-screen group gets its own rows so one ring can wrap it.
         let groupRows = n <= k ? 0 : (g + k - 1) / k
-        let cell: (Int) -> (Int, Int) = { i in
-            n <= k ? (i, 0) : i < g ? (i % k, i / k) : ((i - g) % k, groupRows + (i - g) / k)
-        }
-        cells = (0..<n).map(cell)
-        let rows = n <= k ? 1 : groupRows + (n - g + k - 1) / k
+        let grid = (0..<n).map { i in n <= k ? (i, 0) : i < g ? (i % k, i / k) : ((i - g) % k, groupRows + (i - g) / k) }
+        cells = grid
+        let rows = grid.map(\.1).max()! + 1 // n ≥ 1: startSwitcher returns early when there are no windows
         let w = CGFloat(k) * Tile.W + CGFloat(k - 1) * gap + 2 * pad
         let h = CGFloat(rows) * Tile.H + CGFloat(rows - 1) * gap + 2 * pad
-        panel = NSPanel(contentRect: NSRect(x: area.midX - w / 2, y: area.midY - h / 2, width: w, height: h),
-                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.level = .popUpMenu; panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-        let fx = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: w, height: h))
-        fx.material = .hudWindow; fx.blendingMode = .behindWindow; fx.state = .active
-        fx.wantsLayer = true; fx.layer?.cornerRadius = 20; fx.layer?.masksToBounds = true
+        panel = overlayPanel(NSRect(x: area.midX - w / 2, y: area.midY - h / 2, width: w, height: h), shadow: true)
+        let fx = frosted(NSRect(x: 0, y: 0, width: w, height: h), radius: 20)
         panel.contentView = fx
         for (i, win) in wins.enumerated() {
-            let t = Tile(win), (c, r) = cell(i)
+            let t = Tile(win), (c, r) = grid[i]
             t.setFrameOrigin(NSPoint(x: pad + CGFloat(c) * (Tile.W + gap), y: h - pad - Tile.H - CGFloat(r) * (Tile.H + gap)))
             t.onClick = { [weak self] in self.map { $0.onPick?($0.wins[i]) } }
             fx.addSubview(t); tiles.append(t)
@@ -411,6 +418,8 @@ final class Controller {
     var lastSnap: [CGWindowID: (Zone, CGRect)] = [:]      // what we set, so stepped-size apps still match
     let systemWide: AXUIElement = { let s = AXUIElementCreateSystemWide(); AXUIElementSetMessagingTimeout(s, 0.1); return s }()
 
+    static let arrows: [Int: Key] = [123: .left, 124: .right, 126: .up, 125: .down]
+
     /// Returns true to swallow the event.
     func handle(_ type: CGEventType, _ e: CGEvent) -> Bool {
         let f = e.flags
@@ -433,13 +442,12 @@ final class Controller {
                 }
                 return true
             }
-            if k == 48 && (mods == .maskAlternate || mods == [.maskAlternate, .maskShift]) {
-                startSwitcher(back: mods.contains(.maskShift)); return true
-            }
-            let arrows: [Int: Key] = [123: .left, 124: .right, 126: .up, 125: .down]
-            if mods == .maskAlternate, let key = arrows[k], !typingInTextField() { keySnap(key); return true }
+            // Everything below needs ⌥ (⌥Tab, ⌥ + arrows); this runs on every key press, so leave early.
+            guard mods == .maskAlternate || mods == [.maskAlternate, .maskShift] else { return false }
+            if k == 48 { startSwitcher(back: mods.contains(.maskShift)); return true }
+            guard let key = Controller.arrows[k] else { return false }
             // ⌥⇧ + arrows snap even while typing (gives up ⌥⇧ word-selection in text).
-            if mods == [.maskAlternate, .maskShift], let key = arrows[k] { keySnap(key); return true }
+            if mods.contains(.maskShift) || !typingInTextField() { keySnap(key); return true }
         default: break
         }
         return false
@@ -551,15 +559,19 @@ final class Controller {
 
 }
 
+/// How far apart two window edges can be and still count as one shared line.
+let edgeTol: CGFloat = 12
+
 /// True when `p` (where the mouse went down) is on the line windows `a` and `b` share, away from its ends.
 /// Grabbing a window's top, bottom, outer edges or corners leaves the neighbour alone.
-func grabsSharedEdge(p: CGPoint, a: CGRect, b: CGRect, tol: CGFloat = 12, reach: CGFloat = 10, ends: CGFloat = 24) -> Bool {
+func grabsSharedEdge(p: CGPoint, a: CGRect, b: CGRect) -> Bool {
+    let reach: CGFloat = 10, ends: CGFloat = 24 // grab zone either side of the line; dead zone at each end
     let vStart = max(a.minY, b.minY) + ends, vEnd = min(a.maxY, b.maxY) - ends
     let hStart = max(a.minX, b.minX) + ends, hEnd = min(a.maxX, b.maxX) - ends
-    for (edgeA, edgeB) in [(a.maxX, b.minX), (a.minX, b.maxX)] where abs(edgeA - edgeB) <= tol {
+    for (edgeA, edgeB) in [(a.maxX, b.minX), (a.minX, b.maxX)] where abs(edgeA - edgeB) <= edgeTol {
         if abs(p.x - (edgeA + edgeB) / 2) <= reach, p.y > vStart, p.y < vEnd { return true }
     }
-    for (edgeA, edgeB) in [(a.maxY, b.minY), (a.minY, b.maxY)] where abs(edgeA - edgeB) <= tol {
+    for (edgeA, edgeB) in [(a.maxY, b.minY), (a.minY, b.maxY)] where abs(edgeA - edgeB) <= edgeTol {
         if abs(p.y - (edgeA + edgeB) / 2) <= reach, p.x > hStart, p.x < hEnd { return true }
     }
     return false
@@ -599,28 +611,26 @@ final class Divider {
     func begin(at p: CGPoint, flags: CGEventFlags) -> Bool {
         solo = false
         guard controller.anims.isEmpty else { return false }
-        let me = getpid()
-        let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        let wins: [(id: CGWindowID, pid: pid_t, f: CGRect)] = info.compactMap { d in
-            guard (d[kCGWindowLayer as String] as? Int) == 0, let id = d[kCGWindowNumber as String] as? CGWindowID,
-                  let pid = d[kCGWindowOwnerPID as String] as? pid_t, pid != me,
-                  let bd = d[kCGWindowBounds as String] as? NSDictionary, let f = CGRect(dictionaryRepresentation: bd),
-                  f.width >= 100, f.height >= 100 else { return nil }
-            return (id, pid, f)
-        }
+        let info = cgWindows(.optionOnScreenOnly)
         // The click must land on one of the two windows (frontmost under the pointer, edge zone included),
         // not on a menu, popover or Deskhand's own ⌥Tab panel sitting above the line.
         let under = info.first { d in
             // Skip what clicks pass through: the Dock's invisible full-screen window and the pointer itself (a Window Server window).
-            guard !["Dock", "Window Server"].contains(d[kCGWindowOwnerName as String] as? String ?? ""),
-                  let bd = d[kCGWindowBounds as String] as? NSDictionary, let f = CGRect(dictionaryRepresentation: bd) else { return false }
+            guard !["Dock", "Window Server"].contains(d[kCGWindowOwnerName as String] as? String ?? ""), let f = bounds(d) else { return false }
             return (d[kCGWindowAlpha as String] as? Double ?? 1) > 0 && f.insetBy(dx: -8, dy: -8).contains(p)
         }
-        guard let topID = under?[kCGWindowNumber as String] as? CGWindowID,
-              let top = wins.first(where: { $0.id == topID }) else { return false }
+        guard let topID = under?[kCGWindowNumber as String] as? CGWindowID else { return false } // most clicks stop here
+        let me = getpid()
+        let wins: [(id: CGWindowID, pid: pid_t, f: CGRect)] = info.compactMap { d in
+            guard (d[kCGWindowLayer as String] as? Int) == 0, let id = d[kCGWindowNumber as String] as? CGWindowID,
+                  let pid = d[kCGWindowOwnerPID as String] as? pid_t, pid != me,
+                  let f = bounds(d), f.width >= 100, f.height >= 100 else { return nil }
+            return (id, pid, f)
+        }
+        guard let top = wins.first(where: { $0.id == topID }) else { return false }
         for a in wins {
-            for b in wins where a.id != b.id && (a.id == top.id || b.id == top.id) {
-                let v = abs(a.f.maxX - b.f.minX) <= 12, h = abs(a.f.maxY - b.f.minY) <= 12
+            for b in (a.id == top.id ? wins : [top]) where a.id != b.id { // every pair that includes the clicked window
+                let v = abs(a.f.maxX - b.f.minX) <= edgeTol, h = abs(a.f.maxY - b.f.minY) <= edgeTol
                 guard v || h, grabsSharedEdge(p: p, a: a.f, b: b.f) else { continue }
                 if flags.contains(.maskAlternate) { solo = true; return false }
                 vertical = v
@@ -630,8 +640,8 @@ final class Divider {
                 // shortcut: a fully hidden window lined up on the same edge moves too; filter by visibility if that bites.
                 sides = wins.filter { span.intersects($0.f) }.compactMap { w in
                     let far = v ? w.f.maxX : w.f.maxY, near = v ? w.f.minX : w.f.minY
-                    return abs(far - line) <= 12 ? Side(id: w.id, pid: w.pid, frame: w.f, before: true)
-                         : abs(near - line) <= 12 ? Side(id: w.id, pid: w.pid, frame: w.f, before: false) : nil
+                    guard let before = abs(far - line) <= edgeTol ? true : abs(near - line) <= edgeTol ? false : nil else { return nil }
+                    return Side(id: w.id, pid: w.pid, frame: w.f, before: before)
                 }
                 let size: (Side) -> CGFloat = { v ? $0.frame.width : $0.frame.height }
                 lo = min(0, Divider.minSize - (sides.filter(\.before).map(size).min() ?? 0))
@@ -666,15 +676,12 @@ final class Divider {
 
     func show(on span: CGRect) {
         origin = span.origin
-        let p = NSPanel(contentRect: flip(span), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        p.level = .popUpMenu; p.isOpaque = false; p.backgroundColor = .clear; p.hasShadow = false; p.ignoresMouseEvents = true
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        let p = overlayPanel(flip(span), shadow: false)
+        p.ignoresMouseEvents = true
         let root = FlippedView(frame: NSRect(origin: .zero, size: span.size))
         p.contentView = root
         views = sides.map { s in
-            let fx = NSVisualEffectView()
-            fx.material = .hudWindow; fx.blendingMode = .behindWindow; fx.state = .active
-            fx.wantsLayer = true; fx.layer?.cornerRadius = 10; fx.layer?.masksToBounds = true
+            let fx = frosted(radius: 10)
             fx.layer?.borderWidth = 1; fx.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
             let icon = NSImageView(image: NSRunningApplication(processIdentifier: s.pid)?.icon ?? NSImage())
             icon.imageScaling = .scaleProportionallyUpOrDown
@@ -715,20 +722,14 @@ let tapCallback: CGEventTapCallBack = { _, type, event, _ in
         return Unmanaged.passUnretained(event)
     }
     switch type {
-    case .leftMouseDown:
-        if divider.begin(at: event.location, flags: event.flags) { return nil }
-        if divider.solo { event.flags.remove(.maskAlternate) }
-        return Unmanaged.passUnretained(event)
-    case .leftMouseDragged:
-        if divider.active { divider.drag(to: event.location); return nil }
-        if divider.solo { event.flags.remove(.maskAlternate) }
-        return Unmanaged.passUnretained(event)
-    case .leftMouseUp:
-        if divider.active { divider.end(); return nil }
-        if divider.solo { event.flags.remove(.maskAlternate); divider.solo = false }
-        return Unmanaged.passUnretained(event)
+    case .leftMouseDown:    if divider.begin(at: event.location, flags: event.flags) { return nil }
+    case .leftMouseDragged: if divider.active { divider.drag(to: event.location); return nil }
+    case .leftMouseUp:      if divider.active { divider.end(); return nil }
     default: return controller.handle(type, event) ? nil : Unmanaged.passUnretained(event)
     }
+    // A mouse event Deskhand didn't take. During a ⌥-drag on a shared line, hide ⌥ so macOS resizes one edge only.
+    if divider.solo { event.flags.remove(.maskAlternate); if type == .leftMouseUp { divider.solo = false } }
+    return Unmanaged.passUnretained(event)
 }
 
 /// The app icon's layout (tall pane left, two stacked right) as a menu bar template image,
@@ -825,18 +826,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc func openScreenRecording() {
-        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+    func openPrivacy(_ pane: String) {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_\(pane)")!)
     }
+    @objc func openScreenRecording() { openPrivacy("ScreenCapture") }
+    @objc func openAccessibility() { openPrivacy("Accessibility") }
 
     @objc func toggleLogin() {
         let s = SMAppService.mainApp
         do { try s.status == .enabled ? s.unregister() : s.register() }
         catch { NSAlert(error: error).runModal() }
-    }
-
-    @objc func openAccessibility() {
-        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
     }
 }
 
@@ -884,12 +883,12 @@ func selfTest() {
 /// visible and in front. Moves your screens around; minimized windows are skipped so none get restored.
 func testFocus() {
     let only = CommandLine.arguments.drop { $0 != "--testfocus" }.dropFirst().first // optional: test windows whose name contains this
-    let wins = listWindows().filter { only == nil || $0.label.contains(only!) }, back = listWindows().first
+    let all = listWindows(), wins = all.filter { only == nil || $0.label.contains(only!) }, back = all.first
     var failed = 0
     for w in wins where !w.minimized {
         focus(w)
         RunLoop.main.run(until: Date() + 2.5) // lets the delayed raise and the desktop switch finish
-        let on = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        let on = cgWindows(.optionOnScreenOnly)
         let visible = on.contains { ($0[kCGWindowNumber as String] as? CGWindowID) == w.id }
         let topOfApp = on.first { ($0[kCGWindowOwnerPID as String] as? pid_t) == w.app.processIdentifier && ($0[kCGWindowLayer as String] as? Int) == 0 }
         let inFront = (topOfApp?[kCGWindowNumber as String] as? CGWindowID) == w.id
