@@ -594,7 +594,9 @@ final class Divider {
         // The click must land on one of the two windows (frontmost under the pointer, edge zone included),
         // not on a menu, popover or Deskhand's own ⌥Tab panel sitting above the line.
         let under = info.first { d in
-            guard let bd = d[kCGWindowBounds as String] as? NSDictionary, let f = CGRect(dictionaryRepresentation: bd) else { return false }
+            // The Dock keeps an invisible full-screen window above everything; clicks pass through it, so skip it.
+            guard (d[kCGWindowOwnerName as String] as? String) != "Dock",
+                  let bd = d[kCGWindowBounds as String] as? NSDictionary, let f = CGRect(dictionaryRepresentation: bd) else { return false }
             return (d[kCGWindowAlpha as String] as? Double ?? 1) > 0 && f.insetBy(dx: -8, dy: -8).contains(p)
         }
         guard let topID = under?[kCGWindowNumber as String] as? CGWindowID,
