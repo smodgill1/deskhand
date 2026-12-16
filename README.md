@@ -23,3 +23,7 @@ macOS ties those permissions to the app's signature. If a code-signing certifica
 ## Notes
 
 Deskhand uses private macOS APIs, the same ones AltTab uses, to focus a specific window on another desktop. A future macOS update could break them.
+
+## Updating
+
+Click **Update from GitHub** in Deskhand's menu. It pulls the latest code into `~/Library/Application Support/Deskhand/src`, builds it and relaunches Deskhand. The menu's **Version** line shows the commit the app was built from, so you can match it against the latest commit on GitHub.

@@ -3,6 +3,7 @@
 set -e
 cd "$(dirname "$0")"
 APP=build/Deskhand.app
+VERSION=$(git rev-parse --short HEAD 2>/dev/null || echo dev) # shown in the menu, so you can match it to GitHub
 rm -rf build && mkdir -p $APP/Contents/MacOS $APP/Contents/Resources
 cp Deskhand.icns $APP/Contents/Resources/
 swiftc -swift-version 5 -O -target arm64-apple-macos14.0 -F /System/Library/PrivateFrameworks -framework SkyLight main.swift -o $APP/Contents/MacOS/Deskhand
@@ -17,7 +18,7 @@ cat > $APP/Contents/Info.plist <<PLIST
 <key>CFBundleExecutable</key><string>Deskhand</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>1.1</string>
-<key>CFBundleVersion</key><string>2</string>
+<key>CFBundleVersion</key><string>$VERSION</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>
 </dict></plist>

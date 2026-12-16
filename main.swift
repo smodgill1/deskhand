@@ -594,8 +594,8 @@ final class Divider {
         // The click must land on one of the two windows (frontmost under the pointer, edge zone included),
         // not on a menu, popover or Deskhand's own ⌥Tab panel sitting above the line.
         let under = info.first { d in
-            // The Dock keeps an invisible full-screen window above everything; clicks pass through it, so skip it.
-            guard (d[kCGWindowOwnerName as String] as? String) != "Dock",
+            // Skip what clicks pass through: the Dock's invisible full-screen window and the pointer itself (a Window Server window).
+            guard !["Dock", "Window Server"].contains(d[kCGWindowOwnerName as String] as? String ?? ""),
                   let bd = d[kCGWindowBounds as String] as? NSDictionary, let f = CGRect(dictionaryRepresentation: bd) else { return false }
             return (d[kCGWindowAlpha as String] as? Double ?? 1) > 0 && f.insetBy(dx: -8, dy: -8).contains(p)
         }
@@ -737,13 +737,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let axItem = NSMenuItem(title: "", action: #selector(openAccessibility), keyEquivalent: "")
     let recItem = NSMenuItem(title: "", action: #selector(openScreenRecording), keyEquivalent: "")
     let restartItem = NSMenuItem(title: "Restart Deskhand", action: #selector(restart), keyEquivalent: "")
+    let updateItem = NSMenuItem(title: "Update from GitHub", action: #selector(update), keyEquivalent: "")
     func applicationDidFinishLaunching(_ n: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = menuBarIcon()
         let menu = NSMenu(); menu.delegate = self
         menu.addItem(withTitle: "⌥⇥ switch windows · ⌥←→↑↓ snap (⌥⇧ while typing)", action: nil, keyEquivalent: "")
         menu.addItem(.separator())
-        [loginItem, axItem, recItem, restartItem].forEach { $0.target = self; menu.addItem($0) }
+        [loginItem, axItem, recItem, restartItem, updateItem].forEach { $0.target = self; menu.addItem($0) }
+        let version = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        menu.addItem(withTitle: "Version \(version)", action: nil, keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Deskhand", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
@@ -774,6 +777,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         axItem.title = AXIsProcessTrusted() ? "✓ Accessibility allowed" : "⚠︎ Allow Accessibility…"
         recItem.title = CGPreflightScreenCaptureAccess() ? "✓ Screen Recording allowed (previews on)"
                                                          : "⚠︎ Screen Recording: allow it, then Restart Deskhand…"
+    }
+
+    /// Pulls the latest code from GitHub into Application Support and runs its build.sh, which installs and relaunches.
+    @objc func update() {
+        let p = Process(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        p.arguments = ["-lc", """
+            set -e
+            D="$HOME/Library/Application Support/Deskhand/src"
+            if [ -d "$D/.git" ]; then git -C "$D" pull --ff-only; else git clone https://github.com/smodgill1/deskhand.git "$D"; fi
+            "$D/build.sh"
+            """]
+        p.standardOutput = out; p.standardError = out
+        // On success build.sh quits this copy and opens the new one, so only a failure gets here.
+        p.terminationHandler = { p in
+            guard p.terminationStatus != 0 else { return }
+            let log = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            DispatchQueue.main.async {
+                let a = NSAlert(); a.messageText = "Update failed"; a.informativeText = String(log.suffix(1500)); a.runModal()
+            }
+        }
+        do { try p.run() } catch { NSAlert(error: error).runModal() }
     }
 
     @objc func restart() {
