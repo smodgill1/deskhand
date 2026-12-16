@@ -5,6 +5,6 @@ cd "$(dirname "$0")"
 ./build.sh
 pkill -x Deskhand || true
 while pgrep -x Deskhand >/dev/null; do sleep 0.1; done # open fails (-600) if the old copy is still quitting
-rm -rf /Applications/Deskhand.app && cp -R build.nosync/Deskhand.app /Applications/
+rm -rf /Applications/Deskhand.app && cp -R build/Deskhand.app /Applications/
 open /Applications/Deskhand.app
 echo "installed /Applications/Deskhand.app"

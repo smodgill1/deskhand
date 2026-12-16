@@ -1,8 +1,9 @@
 #!/bin/zsh
-# Builds and signs build.nosync/Deskhand.app and runs its self-test. Installs nothing (install.sh does that).
+# Builds and signs build/Deskhand.app and runs its self-test. Installs nothing (install.sh does that).
 set -e
 cd "$(dirname "$0")"
-APP=build.nosync/Deskhand.app # .nosync: iCloud Drive (Documents) re-adds Finder data mid-signing otherwise
+OUT=$HOME/Library/Caches/Deskhand/build # outside Documents: iCloud Drive stamps Finder data on app bundles there, which breaks signing
+APP=$OUT/Deskhand.app
 FW=$APP/Contents/Frameworks/Sparkle.framework
 
 # Sparkle (the update library), pinned and checked against its published SHA-256.
@@ -19,7 +20,7 @@ VERSION=${VERSION:-$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')}
 VERSION=${VERSION:-0.0.0}
 BUILD=$(git rev-list --count HEAD)
 
-rm -rf build.nosync && mkdir -p $APP/Contents/MacOS $APP/Contents/Resources $APP/Contents/Frameworks
+rm -rf $OUT && ln -sfn $OUT build && mkdir -p $APP/Contents/MacOS $APP/Contents/Resources $APP/Contents/Frameworks
 cp Deskhand.icns $APP/Contents/Resources/ && cp vendor/Sparkle/LICENSE $APP/Contents/Resources/Sparkle-LICENSE # Sparkle's MIT licence must ship with it
 ditto vendor/Sparkle/Sparkle.framework $FW
 rm -rf $FW/XPCServices $FW/Versions/B/XPCServices # only sandboxed apps need these

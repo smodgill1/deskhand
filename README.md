@@ -27,7 +27,7 @@ Deskhand updates itself: it checks for a new version once a day and asks before 
 
 It runs `build.sh`, which downloads [Sparkle](https://sparkle-project.org) (the update library, pinned and checksum-checked), compiles `main.swift`, runs the self-test (`Deskhand --selftest`) and signs the app. `install.sh` then installs it to `/Applications` and opens it. You need the Xcode command line tools.
 
-Builds go to `build.nosync/`: the `.nosync` name keeps iCloud Drive from adding Finder data that breaks code signing.
+Builds go to `~/Library/Caches/Deskhand/build`, with a `build` shortcut in the project. Building outside the project keeps iCloud Drive from adding Finder data that breaks code signing, in case the project sits in Documents.
 
 `build.sh` signs with a **Developer ID Application** certificate if one is in your keychain. If not, it uses a certificate named `Deskhand Local Signing`, or signs ad hoc. macOS ties permissions to the signature, so with ad hoc signing you have to allow Accessibility again after every build.
 

@@ -10,12 +10,12 @@ V=${1:?usage: ./release.sh 1.2.0}
 security find-identity -v -p codesigning | grep -q "Developer ID Application" || { echo "no Developer ID Application certificate"; exit 1; }
 
 VERSION=$V ./build.sh
-OUT=build.nosync/release ZIP=build.nosync/release/Deskhand-$V.zip
+OUT=build/release ZIP=build/release/Deskhand-$V.zip
 mkdir -p $OUT
-ditto -c -k --keepParent build.nosync/Deskhand.app $ZIP
+ditto -c -k --keepParent build/Deskhand.app $ZIP
 xcrun notarytool submit $ZIP --keychain-profile deskhand-notary --wait
-xcrun stapler staple build.nosync/Deskhand.app # so it opens without warnings even offline
-rm $ZIP && ditto -c -k --keepParent build.nosync/Deskhand.app $ZIP
+xcrun stapler staple build/Deskhand.app # so it opens without warnings even offline
+rm $ZIP && ditto -c -k --keepParent build/Deskhand.app $ZIP
 # Signs the zip with the update key in your keychain and writes appcast.xml, the feed installed copies check.
 vendor/Sparkle/bin/generate_appcast --download-url-prefix "https://github.com/smodgill1/deskhand/releases/download/v$V/" $OUT
 
