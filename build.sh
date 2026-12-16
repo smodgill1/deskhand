@@ -25,6 +25,7 @@ cat > $APP/Contents/Info.plist <<PLIST
 PLIST
 # A stable local certificate keeps macOS permissions across rebuilds; fall back to ad-hoc if it's missing.
 if security find-identity -p codesigning | grep -q "Deskhand Local Signing"; then SIGN="Deskhand Local Signing"; else SIGN=-; fi
+xattr -cr $APP # copied files can carry Finder tags, which codesign rejects
 codesign --force --sign "$SIGN" $APP
 pkill -x Deskhand || true
 rm -rf /Applications/Deskhand.app && cp -R $APP /Applications/

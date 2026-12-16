@@ -132,39 +132,25 @@ func findAX(pid: pid_t, wid: CGWindowID, timeout: Float) -> AXUIElement? {
     return wins.first { windowID($0) == wid }
 }
 
-@_silgen_name("_AXUIElementCreateWithRemoteToken")
-func _AXUIElementCreateWithRemoteToken(_ data: CFData) -> Unmanaged<AXUIElement>?
-
-/// Windows on other desktops aren't in an app's window list, but they still have accessibility handles.
-/// Build candidate handles by id (pid + "coco" + element id, AltTab's technique) until one matches the window.
-func axOnOtherDesktop(_ w: Win) -> AXUIElement? {
-    var token = Data(count: 20)
-    var pid = w.app.processIdentifier, zero: Int32 = 0, magic: Int32 = 0x636f636f
-    token.replaceSubrange(0..<4, with: Data(bytes: &pid, count: 4))
-    token.replaceSubrange(4..<8, with: Data(bytes: &zero, count: 4))
-    token.replaceSubrange(8..<12, with: Data(bytes: &magic, count: 4))
-    let start = CACurrentMediaTime()
-    for var id in UInt64(0)..<1000 where CACurrentMediaTime() - start < 0.3 {
-        token.replaceSubrange(12..<20, with: Data(bytes: &id, count: 8))
-        guard let el = _AXUIElementCreateWithRemoteToken(token as CFData)?.takeRetainedValue() else { continue }
-        if windowID(el) == w.id { return el }
-    }
-    return nil
-}
-
 func focus(_ w: Win) {
-    let ax = w.ax ?? findAX(w, timeout: 0.5) ?? axOnOtherDesktop(w)
+    let ax = w.ax ?? findAX(w, timeout: 0.5)
     if let ax, w.minimized { AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
     var psn = ProcessSerialNumber()
     GetProcessForPID(w.app.processIdentifier, &psn)
     _SLPSSetFrontProcessWithOptions(&psn, w.id, 0x200) // 0x200 = user-initiated: macOS switches to that window's desktop
     makeKeyWindow(&psn, w.id)
-    if let ax {
+    // On another desktop: macOS only switches desktops for a Launch Services activation (what a Dock click does).
+    // The window-server call above still picks which of the app's windows comes forward.
+    if !w.onScreen, !w.minimized, let url = w.app.bundleURL {
+        let cfg = NSWorkspace.OpenConfiguration(); cfg.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: cfg)
+    }
+    if let ax, w.onScreen || w.minimized {
         AXUIElementSetAttributeValue(AXUIElementCreateApplication(w.app.processIdentifier), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         raise(ax)
         return
     }
-    // Accessibility can't see windows on other desktops until we arrive; raise it once it can.
+    // Accessibility can't raise windows on other desktops until we arrive; raise it once it can.
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { findAX(w, timeout: 1.0).map(raise) }
 }
 
