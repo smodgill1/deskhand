@@ -3,7 +3,7 @@
 A small macOS menu bar app for working with windows the Windows way.
 
 - **⌥Tab**: switch between individual windows, including windows on other desktops and monitors. The windows you can see right now are grouped inside one ring. Use Tab, ⇧Tab or the arrow keys to move, and release ⌥ to jump.
-- **⌥ + arrows**: snap the focused window. ← and → for halves, ↑ for full screen or a quarter, ↓ to restore, and ← or → again to move it to the next screen. Inside a text box, ⌥ + arrows still jump by word; use **⌥⇧ + arrows** to snap there.
+- **⌥ + arrows**: snap the focused window. ← and → for halves. ↑ goes to the top half of the window's width, then full screen, then back. ↓ goes to the bottom half, then restores. Press ← or → again on a half to fit it beside the window on the other side, and again to go back to a half. Inside a text box, ⌥ + arrows still jump by word; use **⌥⇧ + arrows** to snap there.
 - **Drag the line between two side-by-side windows** to resize both at once, like Windows 11. Hold **⌥** while dragging to resize just the window you grabbed.
 
 Apple silicon Macs, macOS 14 or later.

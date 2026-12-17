@@ -48,10 +48,11 @@ func bounds(_ d: [String: Any]) -> CGRect? { (d[kCGWindowBounds as String] as? N
 func axSetFrame(_ w: AXUIElement, _ r: CGRect) {
     var o = r.origin, s = r.size
     guard let pv = AXValueCreate(.cgPoint, &o), let sv = AXValueCreate(.cgSize, &s) else { return }
-    // position → size → position: moving first lets the size fit, repeating fixes apps that clamp.
-    AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, pv)
+    // size → position → size: shrinking before moving keeps the window from hanging off the screen (macOS then
+    // stretches it to the screen edge); repeating the size fixes growth that was clamped before the move.
     AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, sv)
     AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, pv)
+    AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, sv)
 }
 
 func windowID(_ w: AXUIElement) -> CGWindowID { var id: CGWindowID = 0; _AXUIElementGetWindow(w, &id); return id }
@@ -68,7 +69,63 @@ struct Win {
     }
 }
 
-/// Every standard window of every regular app, front-most first (z-order ≈ most recently used).
+/// Remembers the windows you focus, most recent first, so ⌥Tab returns to the exact window you used last.
+/// Screen order alone gets this wrong: windows on other desktops or in full screen drop to the back.
+final class Recents {
+    private(set) var ids: [CGWindowID] = []
+    private var observers: [pid_t: AXObserver] = [:]
+
+    func start() {
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
+            guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            self?.watch(app.processIdentifier); self?.noteFocused(app.processIdentifier)
+        }
+        nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] n in
+            guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  let obs = self?.observers.removeValue(forKey: app.processIdentifier) else { return }
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+        }
+        if let app = NSWorkspace.shared.frontmostApplication { watch(app.processIdentifier); noteFocused(app.processIdentifier) }
+    }
+
+    func use(_ id: CGWindowID) {
+        guard id != 0 else { return }
+        ids.removeAll { $0 == id }
+        ids.insert(id, at: 0)
+        if ids.count > 100 { ids.removeLast() }
+    }
+
+    /// Runs on every ⌥Tab press, so a hung app gets 0.1 s, not macOS's default 6 s.
+    func noteFocused(_ pid: pid_t) {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.1)
+        axElement(app, kAXFocusedWindowAttribute).map { use(windowID($0)) }
+    }
+
+    /// Apps you've switched to get an observer for window changes inside the app (clicking another Safari window).
+    private func watch(_ pid: pid_t) {
+        guard observers[pid] == nil else { return }
+        var obs: AXObserver?
+        guard AXObserverCreate(pid, { _, el, _, me in
+            me.map { Unmanaged<Recents>.fromOpaque($0).takeUnretainedValue().use(windowID(el)) }
+        }, &obs) == .success, let obs else { return }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        AXObserverAddNotification(obs, app, kAXFocusedWindowChangedNotification as CFString, Unmanaged.passUnretained(self).toOpaque())
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+        observers[pid] = obs
+    }
+}
+let recents = Recents()
+
+/// ⌥Tab order: windows you used most recently first, then the rest front to back.
+func switchOrder(_ ids: [CGWindowID], recent: [CGWindowID], z: [CGWindowID: Int]) -> [Int] {
+    let rank = Dictionary(recent.enumerated().map { ($1, $0) }, uniquingKeysWith: min)
+    return ids.indices.sorted { (rank[ids[$0]] ?? .max, z[ids[$0]] ?? .max, $0) < (rank[ids[$1]] ?? .max, z[ids[$1]] ?? .max, $1) }
+}
+
+/// Every standard window of every regular app, most recently used first.
 func listWindows() -> [Win] {
     var z: [CGWindowID: Int] = [:]
     for (i, d) in cgWindows(.optionOnScreenOnly).enumerated() where (d[kCGWindowLayer as String] as? Int) == 0 {
@@ -99,8 +156,7 @@ func listWindows() -> [Win] {
         out.append(Win(ax: nil, id: id, app: app, title: name, minimized: false))
     }
     // The on-screen window list is exactly what's visible now, so it also decides the ring (slow apps included).
-    return out.enumerated().sorted { (z[$0.element.id] ?? .max, $0.offset) < (z[$1.element.id] ?? .max, $1.offset) }
-        .map { var w = $0.element; w.onScreen = z[w.id] != nil; return w }
+    return switchOrder(out.map(\.id), recent: recents.ids, z: z).map { var w = out[$0]; w.onScreen = z[w.id] != nil; return w }
 }
 
 func raise(_ ax: AXUIElement) {
@@ -139,13 +195,15 @@ func _AXUIElementCreateWithRemoteToken(_ data: CFData) -> Unmanaged<AXUIElement>
 
 /// Windows on other desktops aren't in an app's window list, but they still have accessibility handles.
 /// Build candidate handles by id (pid + "coco" + element id, AltTab's technique) until one matches the window.
+/// Ids grow as an app makes windows (Finder's pass 1000), so the search is limited by time, not by a count.
 func axOnOtherDesktop(_ w: Win) -> AXUIElement? {
     var token = Data(count: 20) // bytes 4..<8 stay zero
     var pid = w.app.processIdentifier, magic: Int32 = 0x636f636f
     token.replaceSubrange(0..<4, with: Data(bytes: &pid, count: 4))
     token.replaceSubrange(8..<12, with: Data(bytes: &magic, count: 4))
     let start = CACurrentMediaTime()
-    for var id in UInt64(0)..<1000 where CACurrentMediaTime() - start < 0.3 {
+    for var id in UInt64(0)..<1_000_000 {
+        if CACurrentMediaTime() - start > 0.5 { break }
         token.replaceSubrange(12..<20, with: Data(bytes: &id, count: 8))
         guard let el = _AXUIElementCreateWithRemoteToken(token as CFData)?.takeRetainedValue() else { continue }
         if windowID(el) == w.id { return el }
@@ -165,7 +223,8 @@ func isOnScreen(_ id: CGWindowID) -> Bool { windowInfo(id)?[kCGWindowIsOnscreen 
 /// 2. If it's still not visible, activate the app the way a Dock click does (Teams and Activity Monitor ignore 1),
 ///    then raise the exact window once we've arrived.
 func focus(_ w: Win) {
-    let ax = w.ax ?? findAX(w, timeout: 0.5) ?? (w.onScreen ? nil : axOnOtherDesktop(w))
+    recents.use(w.id)
+    let ax = w.ax ?? findAX(w, timeout: 0.5) ?? axOnOtherDesktop(w) // the window may have left this desktop since ⌥Tab listed it
     if let ax, w.minimized { AXUIElementSetAttributeValue(ax, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
     var psn = ProcessSerialNumber()
     GetProcessForPID(w.app.processIdentifier, &psn)
@@ -192,9 +251,16 @@ func focusedWindow() -> AXUIElement? {
 
 // MARK: - Geometry (AX coordinates: origin at top-left of the main screen, y grows down)
 
-enum Zone: CaseIterable { case left, right, max, tl, tr, bl, br }
+/// Which part of the screen's width a snapped window covers. `.span` is a custom width (fitted beside a neighbour).
+enum Cols: Equatable { case left, right, all, span(CGFloat, CGFloat) }
+/// Which part of the screen's height: all of it, or the top or bottom half.
+enum Rows: CaseIterable { case all, top, bottom }
+struct Snap: Equatable {
+    var cols: Cols, rows: Rows
+    static let left = Snap(cols: .left, rows: .all), right = Snap(cols: .right, rows: .all), max = Snap(cols: .all, rows: .all)
+}
 enum Key { case left, right, up, down }
-enum Act: Equatable { case snap(Zone), restore, toScreen(Int, Zone) }
+enum Act: Equatable { case snap(Snap), restore, fill(Key) }
 
 /// Flips between AppKit (bottom-left origin) and AX (top-left origin); the formula is its own inverse.
 func flip(_ r: CGRect) -> CGRect {
@@ -202,55 +268,67 @@ func flip(_ r: CGRect) -> CGRect {
     return CGRect(x: r.minX, y: h - r.maxY, width: r.width, height: r.height)
 }
 
-func rect(_ z: Zone, _ v: CGRect) -> CGRect {
+func rect(_ s: Snap, _ v: CGRect) -> CGRect {
     let hw = (v.width / 2).rounded(.down), hh = (v.height / 2).rounded(.down)
-    switch z {
-    case .left:  return CGRect(x: v.minX, y: v.minY, width: hw, height: v.height)
-    case .right: return CGRect(x: v.minX + hw, y: v.minY, width: v.width - hw, height: v.height)
-    case .max:   return v
-    case .tl:    return CGRect(x: v.minX, y: v.minY, width: hw, height: hh)
-    case .tr:    return CGRect(x: v.minX + hw, y: v.minY, width: v.width - hw, height: hh)
-    case .bl:    return CGRect(x: v.minX, y: v.minY + hh, width: hw, height: v.height - hh)
-    case .br:    return CGRect(x: v.minX + hw, y: v.minY + hh, width: v.width - hw, height: v.height - hh)
+    let (x0, x1): (CGFloat, CGFloat)
+    switch s.cols {
+    case .left: (x0, x1) = (v.minX, v.minX + hw)
+    case .right: (x0, x1) = (v.minX + hw, v.maxX)
+    case .all: (x0, x1) = (v.minX, v.maxX)
+    case .span(let a, let b): (x0, x1) = (a, b)
+    }
+    let (y0, y1): (CGFloat, CGFloat)
+    switch s.rows {
+    case .all: (y0, y1) = (v.minY, v.maxY)
+    case .top: (y0, y1) = (v.minY, v.minY + hh)
+    case .bottom: (y0, y1) = (v.minY + hh, v.maxY)
+    }
+    return CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+}
+
+/// Which snap a frame is in. Tolerance covers apps that size in steps (Terminal rows, etc.).
+/// A frame touching one side of the screen at any other width counts as a fitted `.span`.
+func snapOf(_ f: CGRect, _ v: CGRect, tol: CGFloat = 40) -> Snap? {
+    func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) <= tol }
+    let rows = Rows.allCases.first { r in let t = rect(Snap(cols: .all, rows: r), v); return near(t.minY, f.minY) && near(t.maxY, f.maxY) }
+    let fixed = [Cols.left, .right, .all].first { c in let t = rect(Snap(cols: c, rows: .all), v); return near(t.minX, f.minX) && near(t.maxX, f.maxX) }
+    let touches = f.width >= 200 && (near(f.minX, v.minX) || near(f.maxX, v.maxX))
+    guard let rows, let cols = fixed ?? (touches ? .span(f.minX, f.maxX) : nil) else { return nil }
+    return Snap(cols: cols, rows: rows)
+}
+
+/// Windows' Win+arrow behaviour with ⌥ instead of ⊞. ← or → again on a half fits it beside its neighbour.
+/// ↑ and ↓ step through top half, full height and bottom half of whatever width the window has.
+/// `wasCols` is the width a window had before ↑ made it full screen, so ↑ again takes it back to that top.
+func nextAct(_ s: Snap?, _ k: Key, wasCols: Cols? = nil) -> Act {
+    guard let s else { return [.left: .snap(.left), .right: .snap(.right), .up: .snap(.max)][k] ?? .restore }
+    switch k {
+    case .left, .right:
+        let same: Cols = k == .left ? .left : .right, other: Cols = k == .left ? .right : .left
+        if s.cols == same { return s.rows == .all ? .fill(k) : .snap(Snap(cols: same, rows: .all)) }
+        if s.cols == other && s.rows == .all { return .restore }
+        return .snap(Snap(cols: same, rows: s.rows))
+    case .up:
+        if s == .max { return .snap(Snap(cols: wasCols ?? .all, rows: .top)) }
+        return .snap(s.rows == .top ? .max : Snap(cols: s.cols, rows: s.rows == .bottom ? .all : .top))
+    case .down:
+        if s == .max || s.rows == .bottom { return .restore }
+        return .snap(Snap(cols: s.cols, rows: s.rows == .top ? .all : .bottom))
     }
 }
 
-/// Which zone a frame sits in. Tolerance covers apps that size in steps (Terminal rows, etc.).
-func zoneOf(_ f: CGRect, _ v: CGRect, tol: CGFloat = 40) -> Zone? {
-    Zone.allCases.first { z in
-        let r = rect(z, v)
-        return abs(r.minX - f.minX) <= tol && abs(r.minY - f.minY) <= tol &&
-               abs(r.width - f.width) <= tol && abs(r.height - f.height) <= tol
+/// Second ⌥← or ⌥→ on a half: the space beside the front-most window on the other side, full height,
+/// so the two fill the screen together. nil when there's no such window or the space is too thin.
+func fillBeside(_ side: Key, _ v: CGRect, others: [CGRect]) -> Snap? {
+    let minW: CGFloat = 200
+    let n = others.first { o in
+        o.width >= minW && o.height >= 150 && o.intersects(v) && // on this display, not one beside it
+        (side == .right ? o.midX < v.midX && o.maxX <= v.maxX - minW : o.midX > v.midX && o.minX >= v.minX + minW)
     }
+    guard let n else { return nil }
+    return Snap(cols: side == .right ? .span(max(n.maxX, v.minX), v.maxX) : .span(v.minX, min(n.minX, v.maxX)), rows: .all)
 }
 
-/// Windows' Win+arrow behaviour, with ⌥ instead of ⊞.
-func nextAct(_ z: Zone?, _ k: Key) -> Act {
-    switch (k, z) {
-    case (.left, .left?):   return .toScreen(-1, .right)
-    case (.left, .right?):  return .restore
-    case (.left, .tr?):     return .snap(.tl)
-    case (.left, .br?):     return .snap(.bl)
-    case (.left, _):        return .snap(.left)
-    case (.right, .right?): return .toScreen(1, .left)
-    case (.right, .left?):  return .restore
-    case (.right, .tl?):    return .snap(.tr)
-    case (.right, .bl?):    return .snap(.br)
-    case (.right, _):       return .snap(.right)
-    case (.up, .left?):     return .snap(.tl)
-    case (.up, .right?):    return .snap(.tr)
-    case (.up, .bl?):       return .snap(.left)
-    case (.up, .br?):       return .snap(.right)
-    case (.up, _):          return .snap(.max)
-    case (.down, .left?):   return .snap(.bl)
-    case (.down, .right?):  return .snap(.br)
-    case (.down, .tl?):     return .snap(.left)
-    case (.down, .tr?):     return .snap(.right)
-    case (.down, _):        return .restore
-    }
-}
-
-func screens() -> [NSScreen] { NSScreen.screens.sorted { $0.frame.minX < $1.frame.minX } }
 func visible(_ s: NSScreen) -> CGRect { flip(s.visibleFrame) }
 func screen(for r: CGRect) -> NSScreen {
     NSScreen.screens.max { flip($0.frame).intersection(r).area < flip($1.frame).intersection(r).area } ?? NSScreen.main!
@@ -399,12 +477,16 @@ final class Glide: NSObject {
         let p = min(1, (CACurrentMediaTime() - start) / dur)
         if p >= 1 { stop(); finish(); return }
         let e = CGFloat(p < 0.5 ? 4 * p * p * p : 1 - pow(-2 * p + 2, 3) / 2)
-        var o = CGPoint(x: from.minX + (to.minX - from.minX) * e, y: from.minY + (to.minY - from.minY) * e)
+        var o = CGPoint(x: (from.minX + (to.minX - from.minX) * e).rounded(), y: (from.minY + (to.minY - from.minY) * e).rounded())
         var s = CGSize(width: (from.width + (to.width - from.width) * e).rounded(),
                        height: (from.height + (to.height - from.height) * e).rounded())
         let t0 = CACurrentMediaTime()
+        // Shrinking: resize before moving, or the window hangs off the screen and macOS stretches it to the edge.
+        let shrink = to.height < from.height || to.width < from.width
+        func size() { if from.size != to.size, let sv = AXValueCreate(.cgSize, &s) { AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, sv) } }
+        if shrink { size() }
         if let pv = AXValueCreate(.cgPoint, &o) { AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, pv) }
-        if from.size != to.size, let sv = AXValueCreate(.cgSize, &s) { AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, sv) }
+        if !shrink { size() }
         if CACurrentMediaTime() - t0 > 0.1 { stop(); finish() } // this app is far too slow to redraw: just land it
     }
 
@@ -416,7 +498,8 @@ final class Glide: NSObject {
 final class Controller {
     var switcher: Picker?
     var original: [CGWindowID: CGRect] = [:]              // frame before first snap, for ⌥↓ restore
-    var lastSnap: [CGWindowID: (Zone, CGRect)] = [:]      // what we set, so stepped-size apps still match
+    var lastSnap: [CGWindowID: (Snap, CGRect)] = [:]      // what we set, so stepped-size apps still match
+    var beforeMax: [CGWindowID: Cols] = [:]               // width before ↑ went full screen, so ↑ again returns to its top
     let systemWide: AXUIElement = { let s = AXUIElementCreateSystemWide(); AXUIElementSetMessagingTimeout(s, 0.1); return s }()
 
     static let arrows: [Int: Key] = [123: .left, 124: .right, 126: .up, 125: .down]
@@ -469,6 +552,8 @@ final class Controller {
 
     // ⌥Tab
     func startSwitcher(back: Bool) {
+        // The window you're in now always comes first, even if its app's focus change was missed.
+        NSWorkspace.shared.frontmostApplication.map { recents.noteFocused($0.processIdentifier) }
         let wins = listWindows()
         guard !wins.isEmpty else { return }
         let scr = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main!
@@ -488,7 +573,7 @@ final class Controller {
 
     // Snapping
     var anims: [CGWindowID: Glide] = [:]
-    var pending: [CGWindowID: Zone] = [:]   // where an in-flight glide is heading, so quick repeat presses chain correctly
+    var pending: [CGWindowID: Snap] = [:]   // where an in-flight glide is heading, so quick repeat presses chain correctly
     var restoring: Set<CGWindowID> = []
     var enhancedOff: Set<pid_t> = []
 
@@ -510,9 +595,9 @@ final class Controller {
         }
     }
 
-    func apply(_ w: AXUIElement, _ z: Zone, on s: NSScreen) {
+    func apply(_ w: AXUIElement, _ z: Snap, on s: NSScreen) {
         let id = windowID(w)
-        if original[id] == nil, let f = axFrame(w), currentZone(w, f) == nil { original[id] = f }
+        if original[id] == nil, let f = axFrame(w), currentSnap(w, f) == nil { original[id] = f }
         pending[id] = z; restoring.remove(id)
         animate(w, to: rect(z, visible(s))) { [weak self] got in
             guard let self, self.pending[id] == z else { return }
@@ -521,19 +606,19 @@ final class Controller {
         }
     }
 
-    func currentZone(_ w: AXUIElement, _ f: CGRect) -> Zone? {
+    func currentSnap(_ w: AXUIElement, _ f: CGRect) -> Snap? {
         let id = windowID(w)
         if restoring.contains(id) { return nil }
         if let z = pending[id] { return z }
         if let (z, r) = lastSnap[id], abs(r.minX - f.minX) < 2, abs(r.minY - f.minY) < 2,
            abs(r.width - f.width) < 2, abs(r.height - f.height) < 2 { return z }
-        return zoneOf(f, visible(screen(for: f)))
+        return snapOf(f, visible(screen(for: f)))
     }
 
     func restore(_ w: AXUIElement) {
         guard let f = axFrame(w) else { return }
         let id = windowID(w)
-        let wasSnapped = currentZone(w, f) != nil
+        let wasSnapped = currentSnap(w, f) != nil
         lastSnap[id] = nil; pending[id] = nil
         var target = original.removeValue(forKey: id)
         if target == nil && wasSnapped { // snapped by something else: settle at a comfortable centred size
@@ -548,13 +633,20 @@ final class Controller {
     func keySnap(_ key: Key) {
         guard let w = focusedWindow(), let f = axFrame(w) else { return }
         let scr = screen(for: f)
-        switch nextAct(currentZone(w, f), key) {
-        case .snap(let z): apply(w, z, on: scr)
+        let id = windowID(w), now = currentSnap(w, f)
+        switch nextAct(now, key, wasCols: beforeMax[id]) {
+        case .snap(let s):
+            if s == .max { beforeMax[id] = now?.cols }
+            apply(w, s, on: scr)
         case .restore: restore(w)
-        case .toScreen(let d, let z):
-            let all = screens()
-            guard let i = all.firstIndex(of: scr), all.indices.contains(i + d) else { return }
-            apply(w, z, on: all[i + d])
+        case .fill(let side):
+            // Front-most other windows on this screen, so the one you see beside it is the one matched.
+            let others = cgWindows(.optionOnScreenOnly).compactMap { d -> CGRect? in
+                guard (d[kCGWindowLayer as String] as? Int) == 0, (d[kCGWindowNumber as String] as? CGWindowID) != id,
+                      (d[kCGWindowOwnerPID as String] as? pid_t) != getpid() else { return nil }
+                return bounds(d)
+            }
+            fillBeside(side, visible(scr), others: others).map { apply(w, $0, on: scr) }
         }
     }
 
@@ -775,6 +867,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         if !AXIsProcessTrusted() { welcome() }
         startTap()
+        recents.start()
     }
 
     /// First launch: say why Accessibility is needed before macOS asks. Screen Recording is asked for from the menu, only if wanted.
@@ -842,18 +935,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 func selfTest() {
     let v = CGRect(x: 0, y: 25, width: 1440, height: 875)
-    for z in Zone.allCases { precondition(zoneOf(rect(z, v), v) == z, "zone round-trip \(z)") }
-    precondition(rect(.left, v).width + rect(.right, v).width == v.width)
-    precondition(rect(.tl, v).height + rect(.bl, v).height == v.height)
-    precondition(zoneOf(CGRect(x: 300, y: 200, width: 600, height: 400), v) == nil)
-    precondition(nextAct(nil, .left) == .snap(.left))
-    precondition(nextAct(.left, .left) == .toScreen(-1, .right))
-    precondition(nextAct(.right, .left) == .restore)
-    precondition(nextAct(.left, .up) == .snap(.tl))
-    precondition(nextAct(.left, .down) == .snap(.bl))
-    precondition(nextAct(.tl, .right) == .snap(.tr))
-    precondition(nextAct(.max, .down) == .restore)
-    precondition(nextAct(nil, .up) == .snap(.max))
+    func r(_ c: Cols, _ rows: Rows = .all) -> CGRect { rect(Snap(cols: c, rows: rows), v) }
+    for c in [Cols.left, .right, .all, .span(0, 600), .span(600, 1440)] {
+        for rows in Rows.allCases { precondition(snapOf(r(c, rows), v) == Snap(cols: c, rows: rows), "snap round-trip \(c) \(rows)") }
+    }
+    precondition(r(.left).width + r(.right).width == v.width && r(.left, .top).height + r(.left, .bottom).height == v.height)
+    precondition(snapOf(CGRect(x: 300, y: 200, width: 600, height: 400), v) == nil)
+    // Every arrow sequence, walked the way keySnap does it (minus the glide). nil = restored to its own size.
+    func walk(_ start: CGRect?, _ keys: [Key], others: [CGRect] = []) -> [CGRect?] {
+        var f = start, was: Cols?, out: [CGRect?] = []
+        for k in keys {
+            let s = f.flatMap { snapOf($0, v) }
+            switch nextAct(s, k, wasCols: was) {
+            case .snap(let n): if n == .max { was = s?.cols }; f = rect(n, v)
+            case .restore: f = nil
+            case .fill(let side): if let n = fillBeside(side, v, others: others) { f = rect(n, v) }
+            }
+            out.append(f)
+        }
+        return out
+    }
+    let free = CGRect(x: 300, y: 200, width: 600, height: 400), M = v
+    let claude = CGRect(x: 0, y: 25, width: 600, height: 875), wa = CGRect(x: 1100, y: 25, width: 340, height: 875)
+    let fitR = r(.span(600, 1440)), fitL = r(.span(0, 1100))
+    // ⌥→ / ⌥← repeated: half, fit beside the neighbour, half, fit… and never off the screen.
+    precondition(walk(free, [.right, .right, .right, .right], others: [claude]) == [r(.right), fitR, r(.right), fitR])
+    precondition(walk(free, [.left, .left, .left, .left], others: [claude, wa]) == [r(.left), fitL, r(.left), fitL]) // skips windows on its own side
+    precondition(walk(r(.right), [.right], others: []) == [r(.right)])             // nothing to fit beside: stays put
+    let leftDisplay = CGRect(x: -2000, y: 25, width: 1200, height: 875)            // front-most, but on the display to the left
+    precondition(walk(r(.right), [.right], others: [leftDisplay, claude]) == [fitR])
+    precondition(walk(r(.right), [.left, .left]) == [nil, r(.left)])               // other half → restore, then left half
+    // ⌥↑ repeated: top, full screen, back to that top, full screen…
+    precondition(walk(r(.right), [.up, .up, .up, .up]) == [r(.right, .top), M, r(.right, .top), M])
+    precondition(walk(free, [.up, .up, .up]) == [M, r(.all, .top), M])
+    // ⌥↓ repeated: bottom, then restore (shrink). Top ↓ goes back to full height.
+    precondition(walk(r(.left), [.down, .down]) == [r(.left, .bottom), nil])
+    precondition(walk(r(.left, .top), [.down, .down, .up]) == [r(.left), r(.left, .bottom), r(.left)])
+    precondition(walk(M, [.down]) == [nil])
+    // The same up/down on a fitted window keeps its fitted width.
+    precondition(walk(fitR, [.up, .up, .up, .down, .down, .down, .down]) ==
+                 [r(.span(600, 1440), .top), M, r(.span(600, 1440), .top), fitR, r(.span(600, 1440), .bottom), nil, nil])
+    // Quarters move across, and a fitted quarter ⌥→ becomes the right half.
+    precondition(walk(r(.left, .top), [.right, .left, .left]) == [r(.right, .top), r(.left, .top), r(.left)])
+    precondition(walk(r(.right, .bottom), [.right]) == [r(.right)])
+    precondition(walk(r(.span(600, 1440), .top), [.right]) == [r(.right, .top)])
     // Divider: two halves of a 1440-wide screen, and two stacked quarters.
     let L = CGRect(x: 0, y: 25, width: 720, height: 875), R = CGRect(x: 720, y: 25, width: 720, height: 875)
     let T = CGRect(x: 720, y: 25, width: 720, height: 437), B = CGRect(x: 720, y: 462, width: 720, height: 438)
@@ -875,6 +1000,8 @@ func selfTest() {
     let l2 = dividerFrame(L, before: true, vertical: true, d: -120), r2 = dividerFrame(R, before: false, vertical: true, d: -120)
     precondition(l2 == CGRect(x: 0, y: 25, width: 600, height: 875) && r2 == CGRect(x: 600, y: 25, width: 840, height: 875))
     precondition(dividerFrame(B, before: false, vertical: false, d: 50) == CGRect(x: 720, y: 512, width: 720, height: 388))
+    // ⌥Tab order: last-used windows first (5 is on another desktop, so not in z), then the rest front to back.
+    precondition(switchOrder([3, 7, 9, 5], recent: [9, 5], z: [9: 0, 7: 1, 3: 2]) == [2, 3, 1, 0])
     print("selftest ok")
 }
 
@@ -889,7 +1016,8 @@ func testFocus() {
         RunLoop.main.run(until: Date() + 2.5) // lets the delayed raise and the desktop switch finish
         let on = cgWindows(.optionOnScreenOnly)
         let visible = on.contains { ($0[kCGWindowNumber as String] as? CGWindowID) == w.id }
-        let topOfApp = on.first { ($0[kCGWindowOwnerPID as String] as? pid_t) == w.app.processIdentifier && ($0[kCGWindowLayer as String] as? Int) == 0 }
+        let topOfApp = on.first { ($0[kCGWindowOwnerPID as String] as? pid_t) == w.app.processIdentifier && ($0[kCGWindowLayer as String] as? Int) == 0 &&
+            (bounds($0).map { $0.width >= 100 && $0.height >= 100 } ?? false) } // skip helper bits like Word's 66×20 window
         let inFront = (topOfApp?[kCGWindowNumber as String] as? CGWindowID) == w.id
         let appFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == w.app.processIdentifier
         let ok = visible && inFront && appFront
@@ -900,7 +1028,93 @@ func testFocus() {
     print("\(failed) failed of \(wins.filter { !$0.minimized }.count)")
 }
 
+/// Live check (run: Deskhand --testkeys, with another app in front): opens two throwaway windows in a helper app and,
+/// on every display, drives ⌥ + arrows on one beside the other, then checks ⌥Tab's last-used order. Your windows stay put.
+func testKeys() {
+    var failed = 0, total = 0
+    func check(_ ok: Bool, _ what: String) { total += 1; if !ok { failed += 1 }; print("\(ok ? "PASS" : "FAIL")  \(what)") }
+    func settle(_ s: Double = 0.7) { RunLoop.main.run(until: Date() + s) }
+    guard let c = focusedWindow() else { print("needs another app's window in front"); return }
+    let helper = Process()
+    helper.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]); helper.arguments = ["--testwindows"]
+    try? helper.run(); settle(2)
+    defer { helper.terminate() }
+    guard let wins = axWindows(helper.processIdentifier, timeout: 1), wins.count == 2 else { print("helper windows missing"); return }
+    let sorted = wins.sorted { (axGet($0, kAXTitleAttribute) ?? "") < (axGet($1, kAXTitleAttribute) ?? "") }
+    let (a, b) = (sorted[0], sorted[1])
+    func win(_ el: AXUIElement) -> Win? { listWindows().first { $0.id == windowID(el) } }
+    func near(_ x: CGRect?, _ y: CGRect) -> Bool { guard let x else { return false }
+        return abs(x.minX - y.minX) < 3 && abs(x.minY - y.minY) < 3 && abs(x.width - y.width) < 3 && abs(x.height - y.height) < 3 }
+
+    for s in NSScreen.screens {
+        // b sits on the left at 600 wide, a starts as an ordinary window.
+        let v = visible(s)
+        print("— \(s.localizedName) \(v)")
+        axSetFrame(b, CGRect(x: v.minX, y: v.minY, width: 600, height: v.height))
+        let free = CGRect(x: v.minX + 300, y: v.minY + 150, width: 700, height: 450)
+        axSetFrame(a, free)
+        win(b).map(focus); settle(); win(a).map(focus); settle()
+        let fit = Cols.span(axFrame(b)!.maxX, v.maxX)
+        func r(_ c: Cols, _ rows: Rows = .all) -> CGRect { rect(Snap(cols: c, rows: rows), v) }
+        let steps: [(Key, CGRect, String)] = [
+            (.right, r(.right), "→ right half"), (.right, r(fit), "→ fits beside the left window"), (.right, r(.right), "→ right half again"),
+            (.right, r(fit), "→ fits beside again"), (.up, r(fit, .top), "↑ top of the fitted width"), (.up, v, "↑ full screen"),
+            (.up, r(fit, .top), "↑ back to the top"), (.down, r(fit), "↓ full height"), (.down, r(fit, .bottom), "↓ bottom"),
+            (.down, free, "↓ restores its own size"), (.left, r(.left), "← left half"), (.up, r(.left, .top), "↑ top-left"),
+            (.up, v, "↑ full screen"), (.up, r(.left, .top), "↑ back to top-left"), (.right, r(.right, .top), "→ top-right"),
+            (.down, r(.right), "↓ right half"), (.down, r(.right, .bottom), "↓ bottom-right"), (.down, free, "↓ restores"),
+        ]
+        for (k, want, what) in steps {
+            controller.keySnap(k); settle()
+            check(near(axFrame(a), want), "\(what)   got \(axFrame(a).map { "\($0)" } ?? "nil")")
+        }
+        // Linked resize: halves side by side, the shared line dragged left then right; both windows land exactly.
+        axSetFrame(b, r(.left)); axSetFrame(a, r(.right)); settle(0.3)
+        for d: CGFloat in [-150, 260] {
+            let (fb, fa) = (axFrame(b)!, axFrame(a)!)
+            let (wb, wa) = (dividerFrame(fb, before: true, vertical: true, d: d), dividerFrame(fa, before: false, vertical: true, d: d))
+            axSetFrame(b, wb); axSetFrame(a, wa); settle(0.3)
+            check(near(axFrame(b), wb) && near(axFrame(a), wa), "linked resize, line moved \(Int(d))   got \(axFrame(b)!) \(axFrame(a)!)")
+        }
+    }
+
+    // ⌥Tab: a quick tap goes back to the exact window you came from, not just its app.
+    recents.start()
+    func quickTap() -> Win? {
+        NSWorkspace.shared.frontmostApplication.map { recents.noteFocused($0.processIdentifier) } // as startSwitcher does
+        let l = listWindows(); return l.count > 1 ? l[1] : nil
+    }
+    print("— ⌥Tab")
+    win(a).map(focus); settle(); win(c).map(focus); settle()
+    check(quickTap()?.id == windowID(a), "⌥Tab from another app returns to the window you came from")
+    win(a).map(focus); settle()
+    raise(b); settle() // like clicking the app's other window
+    win(c).map(focus); settle()
+    check(quickTap()?.id == windowID(b), "⌥Tab returns to the window you clicked last, not its app's other one")
+    quickTap().map(focus); settle()
+    check(quickTap()?.id == windowID(c), "⌥Tab again flips back")
+    quickTap().map(focus); settle()
+    check(quickTap()?.id == windowID(b), "and again flips forward")
+    win(c).map(focus); settle()
+    print("\(failed) failed of \(total)")
+}
+
+/// Helper app for --testkeys: two plain resizable windows.
+func testWindows() {
+    NSApplication.shared.setActivationPolicy(.regular)
+    let wins = ["Deskhand test A", "Deskhand test B"].map { t in
+        let w = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 500, height: 350),
+                         styleMask: [.titled, .resizable, .closable, .miniaturizable], backing: .buffered, defer: false)
+        w.title = t; w.isReleasedWhenClosed = false; w.makeKeyAndOrderFront(nil); return w
+    }
+    NSApp.activate()
+    withExtendedLifetime(wins) { NSApplication.shared.run() }
+}
+
 if CommandLine.arguments.contains("--selftest") { selfTest(); exit(0) }
+// Inside a running app, so macOS reports each display's real usable area (it leaves out the menu bar).
+if CommandLine.arguments.contains("--testkeys") { DispatchQueue.main.async { testKeys(); exit(0) }; NSApplication.shared.run() }
+if CommandLine.arguments.contains("--testwindows") { testWindows() }
 if CommandLine.arguments.contains("--testfocus") { testFocus(); exit(0) }
 
 let app = NSApplication.shared
